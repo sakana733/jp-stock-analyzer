@@ -101,6 +101,32 @@ def get_yahoo_japan_ratios(symbol):
     return result
 
 
+def get_pts_price(symbol):
+    try:
+        url = f"https://finance.yahoo.co.jp/quote/{symbol}"
+        response = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=15
+        )
+        response.raise_for_status()
+        page_html = html.unescape(response.text)
+
+        match = re.search(
+            r'ptsPriceRow.{0,15000}?_StyledNumber__value[^>]*>([\d,]+(?:\.\d+)?)</span>',
+            page_html,
+            re.DOTALL
+        )
+        if match:
+            return float(match.group(1).replace(",", ""))
+
+    except Exception as e:
+        st.warning("PTS取得エラー")
+        st.write(str(e))
+
+    return None
+
+
 def get_company_name(symbol):
     """銘柄名を取得。取得できない場合は証券コードを表示する。"""
     # 日本語の銘柄名が取得できる場合はYahoo!ファイナンス日本版を優先。
@@ -141,7 +167,6 @@ def get_financials(symbol):
    
     ticker = yf.Ticker(symbol)
     info = ticker.info
-    st.write("財務データの取得状況：", len(info), "項目")
     jp_ratios = get_yahoo_japan_ratios(symbol)
     return {
         "時価総額": safe_number(info.get("marketCap")),
@@ -286,7 +311,7 @@ if run:
     st.subheader("1. 株価とテクニカル指標")
     company_name = get_company_name(symbol)
     st.markdown(f"### {company_name}（{code}）")
-    c1, c2, c3 = st.columns(3)
+    c1, c2, c3, c4 = st.columns(4)
     # 前営業日の終値を基準に前日比を算出（休場日は直近の取引日を使用）
     current_close = float(df["Close"].iloc[-1])
     previous_close = float(df["Close"].iloc[-2])
@@ -299,6 +324,15 @@ if run:
     c1.metric("終値", f"{current_close:,.1f} 円", delta=delta_text)
     c2.metric("RSI", f"{latest['RSI']:.1f}")
     c3.metric("テクニカル評価", f"{technical_score(latest):.1f} / 10")
+    pts_price = get_pts_price(symbol)
+    if pts_price is not None:
+        pts_diff = pts_price - current_close
+        pts_diff_pct = pts_diff / current_close * 100 if current_close != 0 else np.nan
+        pts_delta = (f"{pts_diff:+,.1f} 円 ({pts_diff_pct:+.2f}%)"
+                     if np.isfinite(pts_diff_pct) else f"{pts_diff:+,.1f} 円")
+        c4.metric("夜間PTS株価（掲載値）", f"{pts_price:,.1f} 円", delta=pts_delta)
+    else:
+        c4.metric("夜間PTS株価（掲載値）", "取得できません")
 
     fig = go.Figure()
     for column, label in [
