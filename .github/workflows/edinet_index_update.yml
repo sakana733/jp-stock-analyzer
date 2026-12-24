@@ -1,0 +1,42 @@
+name: EDINET Auto Update
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 22 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: edinet-index-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.repository == 'sakana733/jp-stock-analyzer' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: main
+
+      - name: Refresh EDINET index
+        env:
+          EDINET_API_KEY: ${{ secrets.EDINET_API_KEY }}
+        run: python3 edinet_refresh_index.py --refresh
+
+      - name: Save updated files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add edinet_index_history.json edinet_public_index.json
+          if git diff --cached --quiet; then
+            echo "No changes"
+          else
+            git commit -m "Automatic EDINET index update"
+            git push origin HEAD:main
+          fi
