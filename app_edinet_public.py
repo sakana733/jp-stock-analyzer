@@ -14,8 +14,8 @@ import threading
 import time
 import json
 
-st.set_page_config(page_title="日本株分析・EDINET公開準備版", layout="wide")
-st.title("日本株分析アプリ・EDINET公開準備版")
+st.set_page_config(page_title="日本株分析・EDINET財務拡張版", layout="wide")
+st.title("日本株分析アプリ・EDINET財務拡張版")
 st.caption("株価・テクニカル分析・財務情報・信用取引情報・バックテスト")
 
 with st.sidebar:
@@ -29,7 +29,7 @@ with st.sidebar:
     api_key = st.text_input(
         "J-Quants APIキー（任意）", type="password"
     )
-    st.caption("ROE・自己資本比率はEDINETの公開書類索引を利用します。利用者のEDINET APIキー入力は不要です。")
+    st.caption("年次財務（ROE・自己資本比率・売上高・営業利益・親会社帰属利益）はEDINETを利用します。利用者のEDINET APIキー入力は不要です。")
     run = st.button("分析する", type="primary")
 
 def get_prices(symbol, period):
@@ -203,6 +203,7 @@ def fetch_indexed_ratios(doc_id, period_end, _api_key):
     from urllib.request import build_opener
     from edinet_auto_test import NoRedirect, request
     from edinet_ratios_unified import analyze, read_zip, DataError
+    from edinet_financials_v2 import analyze_financials
 
     reserve_edinet_call()
     try:
@@ -213,7 +214,13 @@ def fetch_indexed_ratios(doc_id, period_end, _api_key):
             path.write_bytes(body)
             if not zipfile.is_zipfile(path):
                 raise PublicDataError("EDINETから有効なZIPを取得できませんでした。")
-            result = analyze(read_zip(path))
+            root = read_zip(path)
+            result = analyze(root)
+            try:
+                result["financial_details"] = analyze_financials(root, result)
+            except (DataError, ValueError, TypeError):
+                result["financial_details"] = None
+                result["warnings"].append("追加財務指標の会計期間等を確認できませんでした。")
         if not result["end_date"] or result["end_date"] != period_end:
             raise PublicDataError("EDINETの書類一覧とXBRLの決算期末が一致しません。")
         return result
@@ -250,37 +257,37 @@ def get_edinet_financials(code):
 
 
 def get_financials(symbol):
-    """EDINET・Yahooを独立処理し、失敗した指標だけを欠損扱いにする。"""
-    fields = {
-        "時価総額": "marketCap", "PER": "trailingPE", "PBR": "priceToBook",
-        "営業利益率": "operatingMargins", "売上高": "totalRevenue",
-        "純利益": "netIncomeToCommon",
-    }
+    """EDINET annual data and Yahoo valuation data are kept separate."""
+    fields = {"時価総額": "marketCap", "PER": "trailingPE", "PBR": "priceToBook"}
     values = {name: np.nan for name in (
         "時価総額", "PER", "PBR", "ROE", "営業利益率",
-        "自己資本比率", "売上高", "純利益"
+        "自己資本比率", "売上高", "営業利益", "純利益"
     )}
-    sources = {name: "Yahoo Finance / yfinance" for name in fields}
-    sources.update({"ROE": "EDINET（年次）", "自己資本比率": "EDINET（年次）"})
+    sources = {name: "Yahoo Finance / yfinance" if name in fields
+               else "EDINET（年次）" for name in values}
     messages = []
     try:
         info = yf.Ticker(symbol).info
         if not isinstance(info, dict) or not info:
-            messages.append("Yahooの財務情報を取得できませんでした。")
+            messages.append("Yahooの時価総額・PER・PBRを取得できませんでした。")
         else:
             for name, field in fields.items():
                 values[name] = safe_number(info.get(field))
     except Exception:
-        messages.append("Yahooの財務情報を取得できませんでした。EDINETの取得は継続します。")
+        messages.append("Yahooの時価総額・PER・PBRを取得できませんでした。EDINETの取得は継続します。")
 
     result, message = get_edinet_financials(symbol.removesuffix(".T"))
     if message:
         messages.append(message)
     if result is not None:
-        # EDINETの計算値は百分率。既存スコアは小数（8% = 0.08）を使う。
         values["ROE"] = safe_number(result["roe"]) / 100
         values["自己資本比率"] = safe_number(result["equity_ratio"]) / 100
-    # EDINETが失敗してもYahooのROE・比率で自動補完しない。
+        detail = result.get("financial_details")
+        if detail is not None:
+            values["売上高"] = safe_number(detail["revenue"])
+            values["営業利益"] = safe_number(detail["operating_profit"])
+            values["純利益"] = safe_number(detail["profit"])
+            values["営業利益率"] = safe_number(detail["operating_margin"]) / 100
     return values, sources, result, messages
 
 def get_margin(code, api_key):
@@ -494,8 +501,9 @@ if run:
         elif name in ["PER", "PBR"]:
             display = f"{value:.2f} 倍"
         else:
-            display = f"{value:,.0f}"
-        rows.append({"項目": name, "値": display, "出典": fin_sources[name]})
+            display = f"{value:,.0f} 円"
+        label = {"売上高": "売上高・売上収益", "純利益": "純利益（親会社帰属）"}.get(name, name)
+        rows.append({"項目": label, "値": display, "出典": fin_sources[name]})
     st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True)
 
     if edinet_data is not None:
@@ -515,12 +523,26 @@ if run:
             for when, method in edinet_data["sources"].items():
                 label = "当期末" if when == "CurrentYearInstant" else "前期末"
                 st.write(f"{label}の自己資本：{method}")
+            detail = edinet_data.get("financial_details")
+            if detail is not None:
+                st.write(f"損益の対象期間：{detail['start_date']}〜{detail['end_date']}")
+                for label, key in (("売上高・売上収益", "revenue"),
+                                   ("営業利益", "operating_profit"),
+                                   ("親会社帰属利益", "profit")):
+                    val = detail[key]
+                    st.write(f"{label}：{val:,.0f} 円" if val is not None
+                             else f"{label}：取得できません")
+                    if detail["sources"][key]:
+                        st.caption("根拠タグ：" + " / ".join(detail["sources"][key]))
+                st.caption("営業利益率＝営業利益÷売上高・売上収益×100")
+                for warning in detail["warnings"]:
+                    st.warning(warning)
             for warning in edinet_data["warnings"]:
                 st.warning(warning)
     st.caption(
-        "ROEと自己資本比率はEDINETの年次報告書から計算します。"
+        "ROE・自己資本比率・売上高・営業利益・純利益（親会社帰属）・営業利益率はEDINETの年次報告書に基づきます。"
         "未取得時には別の値で補完しません。"
-        "他の財務情報は従来のYahoo Finance / yfinanceを利用するため、対象期間が異なる場合があります。"
+        "時価総額・PER・PBRはYahoo Finance / yfinanceを利用するため、対象期間が異なる場合があります。"
         "EDINETの四半期・半期決算、訂正報告書の数値反映は未対応です。"
         "公開書類索引の対象期間に限った検索結果です。"
         "出典：[EDINET閲覧サイト](https://disclosure2.edinet-fsa.go.jp/)・"
